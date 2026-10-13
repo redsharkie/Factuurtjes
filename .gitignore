@@ -1,2 +1,6 @@
 08-10-2025.xlsm
-Sponsoren.xlsx
+*.xls*
+output_pdfs/*.*
+output_pdfs/2025-2026/*.*
+output_pdfs/2026-2027/*.*
+.gitignore
