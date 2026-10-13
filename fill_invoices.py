@@ -2,12 +2,14 @@ import argparse
 import json
 import os
 import re
+import zlib
 from typing import Dict, List
 import pprint
 import io
 from reportlab.pdfgen import canvas
 from pdfrw import PageMerge
 from reportlab.pdfbase import pdfmetrics
+from reportlab.pdfbase.ttfonts import TTFont
 
 import pandas as pd
 from pdfrw import PdfReader, PdfWriter, PdfDict, PdfObject, PdfName
@@ -17,6 +19,38 @@ ANNOT_FIELD_KEY = PdfName('T')
 ANNOT_VAL_KEY = PdfName('V')
 SUBTYPE_KEY = PdfName('Subtype')
 WIDGET_SUBTYPE = PdfName('Widget')
+
+# match the template's labels ("Seizoen:", "Factuurnummer:"): Calibri regular 12pt
+# (fallback only; the field's own DA font size from the template takes precedence)
+DEFAULT_FONT_SIZE = 12
+CALIBRI_PATH = os.path.join(os.environ.get('WINDIR', r'C:\Windows'), 'Fonts', 'calibri.ttf')
+
+
+def _register_field_font() -> str:
+    """Register Calibri with reportlab; fall back to Helvetica if it is not available."""
+    try:
+        pdfmetrics.registerFont(TTFont('Calibri', CALIBRI_PATH))
+        return 'Calibri'
+    except Exception:
+        print(f"Warning: could not load Calibri from {CALIBRI_PATH}, falling back to Helvetica.")
+        return 'Helvetica'
+
+
+FIELD_FONT = _register_field_font()
+
+# baseline (y) of the template label next to a field, so the value sits on the same line as the label
+LABEL_BASELINES = {
+    "Factuurdatum": 718.97,  # "Factuurdatum:" label (Calibri 10pt)
+    "Seizoen": 631.55,  # "Seizoen:" label
+    "Factuur nummer": 613.75,  # "Factuurnummer:" label
+    "BTW": 266.88,  # "BTW 0%" label; the BTW field rect sits lower than its table row
+}
+
+# footnote marker after an amount; it hangs past the right edge so the amounts stay aligned
+FOOTNOTE_SUFFIX = " *"
+# the template prints "€ 0,00 *" as static, left-aligned text in the BTW cell; we remove it and draw it ourselves
+BTW_FIELD = "BTW"
+BTW_DEFAULT_TEXT = "€ 0,00" + FOOTNOTE_SUFFIX
 
 
 def _clean_pdf_name(raw):
@@ -51,6 +85,46 @@ def list_pdf_fields(template_path: str) -> List[str]:
 def _escape_pdf_string(s: str) -> str:
     # escape backslash and parentheses for PDF string literal
     return s.replace('\\', '\\\\').replace('(', '\\(').replace(')', '\\)')
+
+
+def _template_font_size(annot):
+    """Return the font size from the field's default appearance (DA) in the template, or None."""
+    da = annot.get(PdfName('DA'))
+    if da is None:
+        parent = annot.get(PdfName('Parent'))
+        da = parent.get(PdfName('DA')) if parent else None
+    m = re.search(r'/\S+\s+([\d.]+)\s+Tf', str(da or ''))
+    if m and float(m.group(1)) > 0:
+        return float(m.group(1))
+    return None
+
+
+def _remove_static_text_in_rect(page, rect) -> None:
+    """Remove template text blocks (BT..ET) positioned with a single absolute Td inside rect."""
+    minx, miny, maxx, maxy = rect
+    contents = page.Contents
+    streams = contents if isinstance(contents, list) else [contents]
+
+    def drop_if_inside(m):
+        block = m.group(0)
+        tds = re.findall(r'(-?[\d.]+)\s+(-?[\d.]+)\s+Td\b', block)
+        if len(tds) != 1 or re.search(r'\b(Tm|TD|T\*)\b', block):
+            return block
+        x, y = float(tds[0][0]), float(tds[0][1])
+        return '' if minx <= x <= maxx and miny <= y <= maxy else block
+
+    for s in streams:
+        raw = s.stream.encode('latin-1')
+        if s.Filter is not None:
+            if str(s.Filter) not in ('/FlateDecode', "['/FlateDecode']"):
+                continue  # unsupported filter, leave untouched
+            raw = zlib.decompress(raw)
+        data = raw.decode('latin-1')
+        new_data = re.sub(r'\bBT\b.*?\bET\b', drop_if_inside, data, flags=re.S)
+        if new_data != data:
+            s.Filter = None
+            s.DecodeParms = None
+            s.stream = new_data
 
 
 def fill_pdf(template_path: str, data: Dict[str, str], out_path: str, override_font_size: int = None) -> None:
@@ -103,9 +177,27 @@ def fill_pdf(template_path: str, data: Dict[str, str], out_path: str, override_f
                 # remove surrounding brackets etc.
                 cleaned = re.sub(r'^[\[\(\{]+|[\]\)\}]+$', '', raw_value).strip()
 
+                # font size as defined for this field in the template (read before DA is overwritten below)
+                template_font_size = _template_font_size(annot)
+
                 # If the PDF field name contains 'bedrag' or 'subtotaal', format as euro: "€ <value>,00"
                 display_text = cleaned
-                if any(k in field_name.lower() for k in ("bedrag", "subtotaal")):
+                if field_name == BTW_FIELD:
+                    # replace the template's static, misaligned BTW text with our own right-aligned text
+                    try:
+                        _remove_static_text_in_rect(page, [float(v) for v in annot.get(PdfName('Rect'))])
+                    except Exception:
+                        pass
+                    numtext = re.sub(r'[^\d\-,.]', '', cleaned).replace(',', '.')
+                    try:
+                        val = float(numtext) if numtext else 0.0
+                    except Exception:
+                        val = 0.0
+                    if abs(val) < 0.0001:
+                        display_text = BTW_DEFAULT_TEXT
+                    else:
+                        display_text = f"€ {int(round(val))},00"
+                elif any(k in field_name.lower() for k in ("bedrag", "subtotaal")):
                     # strip non-numeric except comma/dot and minus
                     numtext = re.sub(r'[^\d\-,.]', '', cleaned)
                     # normalize comma decimal to dot for parsing
@@ -155,11 +247,16 @@ def fill_pdf(template_path: str, data: Dict[str, str], out_path: str, override_f
                 except Exception:
                     minx, miny, width, height, computed_font = 10, 10, 100, 12, 10
 
-                # choose font size (CLI override wins)
-                font_size = override_font_size if override_font_size is not None else computed_font
+                # choose font size: CLI override, else the template's own size, else default (never larger than the field)
+                if override_font_size is not None:
+                    font_size = override_font_size
+                elif template_font_size is not None:
+                    font_size = template_font_size
+                else:
+                    font_size = min(DEFAULT_FONT_SIZE, computed_font)
 
                 # Determine font metrics to vertically center the text
-                font_name = "Helvetica"
+                font_name = FIELD_FONT
                 try:
                     ascent = pdfmetrics.getAscent(font_name) / 1000.0 * font_size
                     descent = pdfmetrics.getDescent(font_name) / 1000.0 * font_size
@@ -170,7 +267,9 @@ def fill_pdf(template_path: str, data: Dict[str, str], out_path: str, override_f
 
                 # horizontal padding and compute text width
                 pad_x = 0
-                text_width = pdfmetrics.stringWidth(display_text, font_name, font_size)
+                # a trailing footnote marker is not counted, so it hangs past the aligned edge
+                aligned_text = display_text[:-len(FOOTNOTE_SUFFIX)] if display_text.endswith(FOOTNOTE_SUFFIX) else display_text
+                text_width = pdfmetrics.stringWidth(aligned_text, font_name, font_size)
 
                 # decide justification (Q): 0=left,1=center,2=right
                 q = None
@@ -193,6 +292,8 @@ def fill_pdf(template_path: str, data: Dict[str, str], out_path: str, override_f
 
                 # compute baseline y so text is vertically centered inside the rect
                 y = miny + (height - text_height) / 2 #+ ascent
+                # put the value on the label's baseline where the template has one
+                y = LABEL_BASELINES.get(field_name, y)
 
                 # use the formatted/display text for drawing
                 texts_by_page.setdefault(pindex, []).append((x, y, display_text, font_size))
@@ -235,7 +336,7 @@ def fill_pdf(template_path: str, data: Dict[str, str], out_path: str, override_f
             c = canvas.Canvas(packet, pagesize=(pw, ph))
             c.setFillColorRGB(0, 0, 0)
             for x, y, text, size in texts:
-                c.setFont("Helvetica", size)
+                c.setFont(FIELD_FONT, size)
                 try:
                     c.drawString(x, y, text)
                 except Exception:
